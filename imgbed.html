@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>图床直链</title>
+<title>图床 / 视频直链</title>
 <style>
   :root {
     --bg: #f6f6f4;
@@ -25,19 +25,24 @@
   }
   .wrap { max-width: 520px; margin: 0 auto; }
   h1 { font-size: 20px; font-weight: 600; margin: 0 0 16px; letter-spacing: 0.5px; }
+  .upload-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
   .drop {
     background: var(--card);
     border: 1.5px dashed #c7c7cc;
     border-radius: 16px;
-    padding: 36px 20px;
+    padding: 28px 12px;
     text-align: center;
     cursor: pointer;
     transition: border-color .2s, background .2s;
   }
   .drop:active { background: #f0f0ee; border-color: var(--accent); }
-  .drop-title { font-size: 16px; font-weight: 500; margin-bottom: 6px; }
-  .drop-sub { font-size: 13px; color: var(--sub); }
-  #fileInput { display: none; }
+  .drop-title { font-size: 15px; font-weight: 500; margin-bottom: 4px; }
+  .drop-sub { font-size: 12px; color: var(--sub); }
+  input[type="file"] { display: none; }
   .status {
     margin: 14px 0 0;
     font-size: 13px;
@@ -62,7 +67,7 @@
     height: 64px;
     border-radius: 10px;
     object-fit: cover;
-    background: #eee;
+    background: #111;
     flex-shrink: 0;
   }
   .info { flex: 1; min-width: 0; }
@@ -106,12 +111,19 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>图床直链</h1>
-  <label class="drop" for="fileInput">
-    <div class="drop-title">点这里选照片上传</div>
-    <div class="drop-sub">支持多选，传完自动生成直链</div>
-  </label>
-  <input id="fileInput" type="file" accept="image/*" multiple>
+  <h1>图床 / 视频直链</h1>
+  <div class="upload-grid">
+    <label class="drop" for="imgInput">
+      <div class="drop-title">上传照片</div>
+      <div class="drop-sub">支持多选</div>
+    </label>
+    <label class="drop" for="vidInput">
+      <div class="drop-title">上传视频</div>
+      <div class="drop-sub">单文件 50MB 内</div>
+    </label>
+  </div>
+  <input id="imgInput" type="file" accept="image/*" multiple>
+  <input id="vidInput" type="file" accept="video/*" multiple>
   <div id="status" class="status"></div>
   <div id="list" class="list"></div>
 </div>
@@ -123,7 +135,8 @@ const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZ
 const BUCKET = "imgbed";
 const STORE_KEY = "imgbed_history_v1";
 
-const fileInput = document.getElementById("fileInput");
+const imgInput = document.getElementById("imgInput");
+const vidInput = document.getElementById("vidInput");
 const statusEl = document.getElementById("status");
 const listEl = document.getElementById("list");
 const toastEl = document.getElementById("toast");
@@ -163,24 +176,39 @@ function saveHistory() {
   } catch (e) {}
 }
 
+function isVideoItem(item) {
+  if (item.type === "video") return true;
+  return /\.(mp4|mov|webm|m4v|mkv|avi)$/i.test(item.url || "");
+}
+
 function render() {
   listEl.innerHTML = "";
   historyList.forEach((item, idx) => {
+    const isVid = isVideoItem(item);
     const el = document.createElement("div");
     el.className = "item";
+    const mediaHtml = isVid
+      ? `<video class="thumb" src="${item.url}" muted playsinline preload="metadata"></video>`
+      : `<img class="thumb" src="${item.url}" alt="">`;
+    const secBtnText = isVid ? "复制HTML" : "Markdown";
     el.innerHTML = `
-      <img class="thumb" src="${item.url}" alt="">
+      ${mediaHtml}
       <div class="info">
         <div class="url">${item.url}</div>
         <div class="btns">
           <button data-act="url">复制直链</button>
-          <button class="sec" data-act="md">Markdown</button>
+          <button class="sec" data-act="sec">${secBtnText}</button>
           <button class="del" data-act="del">删除</button>
         </div>
       </div>
     `;
     el.querySelector('[data-act="url"]').onclick = () => copyText(item.url);
-    el.querySelector('[data-act="md"]').onclick = () => copyText(`![](${item.url})`);
+    el.querySelector('[data-act="sec"]').onclick = () => {
+      const text = isVid
+        ? `<video src="${item.url}" controls playsinline></video>`
+        : `![](${item.url})`;
+      copyText(text);
+    };
     el.querySelector('[data-act="del"]').onclick = async () => {
       if (item.path) {
         try {
@@ -202,35 +230,55 @@ function render() {
   });
 }
 
-async function uploadFile(file) {
-  const ext = (file.name.split(".").pop() || "jpg").toLowerCase().replace(/[^a-z0-9]/g, "") || "jpg";
-  const filename = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
-  const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${filename}`, {
-    method: "POST",
-    headers: {
-      "apikey": SUPABASE_KEY,
-      "Authorization": `Bearer ${SUPABASE_KEY}`,
-      "Content-Type": file.type || "image/jpeg"
-    },
-    body: file
+function uploadFile(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const isVid = (file.type || "").startsWith("video/");
+    const fallbackExt = isVid ? "mp4" : "jpg";
+    const ext = (file.name.split(".").pop() || fallbackExt).toLowerCase().replace(/[^a-z0-9]/g, "") || fallbackExt;
+    const filename = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${SUPABASE_URL}/storage/v1/object/${BUCKET}/${filename}`);
+    xhr.setRequestHeader("apikey", SUPABASE_KEY);
+    xhr.setRequestHeader("Authorization", `Bearer ${SUPABASE_KEY}`);
+    xhr.setRequestHeader("Content-Type", file.type || (isVid ? "video/mp4" : "image/jpeg"));
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(Math.round((e.loaded / e.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        const url = `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${filename}`;
+        resolve({ url, path: filename, type: isVid ? "video" : "image" });
+      } else {
+        reject(new Error(xhr.responseText || `HTTP ${xhr.status}`));
+      }
+    };
+    xhr.onerror = () => reject(new Error("网络错误"));
+    xhr.send(file);
   });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText || `HTTP ${res.status}`);
-  }
-  const url = `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${filename}`;
-  return { url, path: filename };
 }
 
-fileInput.addEventListener("change", async (e) => {
-  const files = Array.from(e.target.files || []);
+async function handleFiles(inputEl) {
+  const files = Array.from(inputEl.files || []);
   if (!files.length) return;
   statusEl.className = "status";
   let okCount = 0;
   for (let i = 0; i < files.length; i++) {
-    statusEl.textContent = `正在上传 (${i + 1}/${files.length})...`;
+    const file = files[i];
+    if (file.size > 50 * 1024 * 1024) {
+      statusEl.className = "status err";
+      statusEl.textContent = "单个文件不能超过 50MB";
+      inputEl.value = "";
+      return;
+    }
+    statusEl.textContent = `正在上传 (${i + 1}/${files.length}) 0%`;
     try {
-      const item = await uploadFile(files[i]);
+      const item = await uploadFile(file, (pct) => {
+        statusEl.textContent = `正在上传 (${i + 1}/${files.length}) ${pct}%`;
+      });
       historyList.unshift(item);
       saveHistory();
       render();
@@ -238,15 +286,18 @@ fileInput.addEventListener("change", async (e) => {
     } catch (err) {
       statusEl.className = "status err";
       statusEl.textContent = `上传失败：${err.message}`;
-      fileInput.value = "";
+      inputEl.value = "";
       return;
     }
   }
   statusEl.className = "status ok";
-  statusEl.textContent = `上传完成（${okCount}张）`;
+  statusEl.textContent = `上传完成（${okCount}个）`;
   if (okCount === 1) copyText(historyList[0].url);
-  fileInput.value = "";
-});
+  inputEl.value = "";
+}
+
+imgInput.addEventListener("change", () => handleFiles(imgInput));
+vidInput.addEventListener("change", () => handleFiles(vidInput));
 
 render();
 </script>
